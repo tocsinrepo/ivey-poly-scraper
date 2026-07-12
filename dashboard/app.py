@@ -83,12 +83,15 @@ with tab_src:
     st.subheader("Verified source scorecards")
     if len(sources):
         s = sources.copy()
+        s["wins"] = pd.to_numeric(s["wins"], errors="coerce").fillna(0)
+        s["losses"] = pd.to_numeric(s["losses"], errors="coerce").fillna(0)
         s["graded"] = s["wins"] + s["losses"]
-        s["hit_rate"] = (s["wins"] / s["graded"].replace(0, pd.NA)).astype(float)
+        # graded==0 -> NaN (float) so untested sources show blank, not a crash
+        s["hit_rate"] = s["wins"] / s["graded"].where(s["graded"] > 0)
         st.dataframe(
             s[["source", "type", "wins", "losses", "hit_rate", "weight", "notes"]],
             use_container_width=True, hide_index=True,
-            column_config={"hit_rate": st.column_config.NumberColumn("hit rate", format="%.0f%%")},
+            column_config={"hit_rate": st.column_config.NumberColumn("hit rate", format="percent")},
         )
         chart = s[s["graded"] > 0].set_index("source")["hit_rate"] * 100
         if len(chart):
