@@ -14,6 +14,11 @@ NOTE: Polymarket's API is unofficial and endpoint shapes change. If a request 40
 check the two BASE_* constants below and the field names in `iter_markets`/`fetch_holders`.
 "Top holder" = biggest position, NOT best record — treat output as a lead list to VET,
 never as blind copy targets. Not financial advice.
+
+VETTING CAVEAT (learned the hard way): a wallet is tagged with a sport if it HOLDS that
+sport's markets, but its profit may come from elsewhere. Our top "MLB" wallet (mooseborzoi)
+turned out to be a World Cup soccer sharp who only dabbles in MLB. Always check WHAT a
+wallet's P&L actually came from (via /positions) before trusting the sport label.
 """
 from __future__ import annotations
 import argparse
@@ -49,26 +54,38 @@ def get(url, params=None, tries=3):
 
 
 def iter_markets(sport: str, limit_markets: int):
-    """Yield (condition_id, question) for active markets tagged with the sport."""
+    """Yield (condition_id, question) for active markets under a sport.
+
+    Two bugs fixed here, both learned live:
+    1. gamma /markets?tag=<sport> silently IGNORES the tag and returns the default
+       (non-sport) market list — that made every sport look identical. Use
+       /events?tag_slug=<sport>, which really filters; each event carries a nested
+       `markets` array with conditionId values.
+    2. Order by volume24hr, NOT startDate. Ordering by date surfaces upcoming games
+       that have ZERO holders (nobody's bet yet) — the scraper wrote 0 rows. The
+       liquid markets (futures + active games) are where the holders are.
+    """
     tag = SPORT_TAGS.get(sport, sport)
-    # Gamma: closed=false, tag filter; paginate a bit.
-    out, offset = [], 0
+    out, offset, seen = [], 0, set()
     while len(out) < limit_markets:
-        js = get(f"{BASE_GAMMA}/markets",
-                 {"closed": "false", "active": "true", "limit": 100,
-                  "offset": offset, "tag": tag})
+        js = get(f"{BASE_GAMMA}/events",
+                 {"closed": "false", "active": "true", "limit": 50,
+                  "offset": offset, "tag_slug": tag,
+                  "order": "volume24hr", "ascending": "false"})  # liquid markets actually have holders
         if not js:
             break
-        rows = js if isinstance(js, list) else js.get("data", [])
-        if not rows:
+        events = js if isinstance(js, list) else js.get("data", [])
+        if not events:
             break
-        for m in rows:
-            cid = m.get("conditionId") or m.get("condition_id") or m.get("id")
-            q = m.get("question") or m.get("title") or ""
-            if cid:
-                out.append((cid, q))
-        offset += 100
-        if len(rows) < 100:
+        for ev in events:
+            for m in (ev.get("markets") or []):
+                cid = m.get("conditionId") or m.get("condition_id")
+                q = m.get("question") or ev.get("title") or ""
+                if cid and cid not in seen:
+                    seen.add(cid)
+                    out.append((cid, q))
+        offset += 50
+        if len(events) < 50:
             break
     return out[:limit_markets]
 
@@ -103,14 +120,8 @@ def fetch_wallet_pnl(wallet: str):
     """Estimate a wallet's realized+unrealized P&L (USD) from its open positions.
 
     Uses data-api /positions?user=<wallet> and sums the per-position cashPnl.
-    This is the difference between 'biggest position' (raw holdings) and a
-    'best wallet' signal: it approximates how much money the wallet has
-    actually MADE, not just how much it has staked.
-
-    UNTESTED against the live endpoint from this build environment (proxy blocked).
-    The endpoint shape is defensive/guessy: if the field names below are wrong,
-    it returns None and the caller falls back to holdings-based ranking. Verify
-    the JSON with:  curl 'https://data-api.polymarket.com/positions?user=0x...'
+    Note: cashPnl includes UNREALIZED gains on open positions; check realizedPnl
+    separately when vetting (see the module-level VETTING CAVEAT).
     """
     js = get(f"{BASE_DATA}/positions", {"user": wallet, "limit": 500})
     if not js:
@@ -134,7 +145,26 @@ def fetch_wallet_pnl(wallet: str):
     return round(total, 2) if seen else None
 
 
-def rank_sport(sport: str, limit_markets: int, top: int, rank_by: str = "pl"):
+def is_sane(row):
+    """Reject artifact wallets (AMM/system/units-bug). Open-position paper P&L
+    cannot realistically dwarf current holdings, and nobody is +$20M unrealized
+    on a sports market. This is what kept an impossible $11B row off the board."""
+    pl = row["est_pl_usd"]
+    if pl == "":
+        return True
+    try:
+        pl = float(pl)
+    except (TypeError, ValueError):
+        return True
+    h = row["total_holdings_usd"] or 0
+    if abs(pl) > 20_000_000:
+        return False
+    if h and abs(pl) > 5 * h:
+        return False
+    return True
+
+
+def rank_sport(sport: str, limit_markets: int, top: int, rank_by: str = "pl", min_markets: int = 1):
     markets = iter_markets(sport, limit_markets)
     print(f"[{sport}] {len(markets)} markets", file=sys.stderr)
     holdings = defaultdict(float)
@@ -148,11 +178,11 @@ def rank_sport(sport: str, limit_markets: int, top: int, rank_by: str = "pl"):
                 handles[wallet] = handle
         time.sleep(0.25)
 
-    # Candidate pool = the biggest-position wallets we saw. Then, if ranking by
-    # P&L, enrich each with an estimated profit and re-sort by that instead.
-    candidates = sorted(holdings.items(), key=lambda kv: kv[1], reverse=True)[: max(top * 2, top)]
+    candidates = sorted(holdings.items(), key=lambda kv: kv[1], reverse=True)[: max(top * 3, top)]
     rows = []
     for w, held in candidates:
+        if mkt_count[w] < min_markets:      # one-position wallets aren't a track record
+            continue
         pnl = fetch_wallet_pnl(w) if rank_by == "pl" else None
         rows.append({
             "wallet": w, "handle": handles.get(w, ""), "sport": sport,
@@ -163,6 +193,7 @@ def rank_sport(sport: str, limit_markets: int, top: int, rank_by: str = "pl"):
         if rank_by == "pl":
             time.sleep(0.25)
 
+    rows = [r for r in rows if is_sane(r)]      # drop artifact/system wallets
     if rank_by == "pl" and any(r["est_pl_usd"] != "" for r in rows):
         rows.sort(key=lambda r: (r["est_pl_usd"] if r["est_pl_usd"] != "" else -1e18), reverse=True)
     else:
@@ -178,13 +209,16 @@ def main():
     ap.add_argument("--rank-by", choices=["pl", "holdings"], default="pl",
                     help="pl = rank by estimated profit (best-wallet signal); "
                          "holdings = rank by raw position size (fast, but not skill)")
+    ap.add_argument("--min-markets", type=int, default=1,
+                    help="require a wallet to hold in >= N of the sport's markets "
+                         "(1 = keep all; raise to 2+ to require multi-market wallets)")
     ap.add_argument("--out", default=str(DATA_DIR / "wallets.csv"))
     args = ap.parse_args()
     sports = args.sport or ["mlb", "wnba"]
 
     all_rows = []
     for sp in sports:
-        all_rows.extend(rank_sport(sp, args.limit_markets, args.top, args.rank_by))
+        all_rows.extend(rank_sport(sp, args.limit_markets, args.top, args.rank_by, args.min_markets))
 
     cols = ["wallet", "handle", "sport", "markets",
             "total_holdings_usd", "est_pl_usd", "verified_record", "weight"]
